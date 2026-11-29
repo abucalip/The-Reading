@@ -6,7 +6,7 @@ import base64
 import logging
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import quote_plus, urlparse
 
 import feedparser
@@ -78,6 +78,71 @@ class _TopicMeta:
     network: str | None = None
     creator: str | None = None
     imdb_id: str | None = None
+
+
+@dataclass
+class _ArtistMeta:
+    name: str
+    count: int = 0
+    mbid: str | None = None
+    disambiguation: str | None = None
+    albums: list[str] = field(default_factory=list)
+    genres: list[str] = field(default_factory=list)
+
+
+def _extract_disambiguation_anchor(artist: str, disambiguation: str | None) -> str | None:
+    """Extract a concise search anchor from a MusicBrainz/bio disambiguation string."""
+    if not disambiguation:
+        return None
+    cleaned = disambiguation.strip()
+    if not cleaned:
+        return None
+    # Prefer an explicit full name containing the artist token (e.g. "Carlos Santana" for "Santana")
+    pattern = re.compile(
+        rf"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+{re.escape(artist)})\b"
+    )
+    match = pattern.search(cleaned)
+    if match:
+        return match.group(1)
+    # If the disambiguation itself is short (<= 4 words), use it directly
+    words = [w for w in re.split(r"\s+", cleaned) if w]
+    if 1 <= len(words) <= 4 and cleaned.lower() != artist.lower():
+        return cleaned
+    return None
+
+
+def _build_artist_query(meta: _ArtistMeta) -> str:
+    """Build a music discovery query, anchoring single-word/generic artist names."""
+    if not _is_generic_title(meta.name):
+        return f'"{meta.name}" music (interview OR essay OR review OR profile)'
+
+    anchors: list[str] = []
+    seen_lower: set[str] = {meta.name.lower()}
+
+    def _add_anchor(candidate: str | None) -> None:
+        if not candidate:
+            return
+        cleaned = candidate.strip()
+        if not cleaned or cleaned.lower() in seen_lower:
+            return
+        seen_lower.add(cleaned.lower())
+        anchors.append(f'"{cleaned}"')
+
+    _add_anchor(_extract_disambiguation_anchor(meta.name, meta.disambiguation))
+    for album in meta.albums:
+        if album.lower() != "unknown album":
+            _add_anchor(album)
+            break
+    for genre in meta.genres:
+        _add_anchor(genre)
+        break
+
+    if len(anchors) == 1:
+        return f'"{meta.name}" {anchors[0]} music (interview OR essay OR review OR profile)'
+    if len(anchors) >= 2:
+        anchor_clause = " OR ".join(anchors[:3])
+        return f'"{meta.name}" ({anchor_clause}) music (interview OR essay OR review OR profile)'
+    return f'"{meta.name}" music (interview OR essay OR review OR profile)'
 
 
 _NETWORK_ALIASES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -172,7 +237,7 @@ def build_discovery_queries(
 
     film_topics: dict[str, _TopicMeta] = {}
     series_topics: dict[str, _TopicMeta] = {}
-    artist_counts: Counter[str] = Counter()
+    artist_topics: dict[str, _ArtistMeta] = {}
     genre_counts: Counter[str] = Counter()
 
     for signal in profile.signals:
@@ -186,7 +251,28 @@ def build_discovery_queries(
                 _merge_topic(series_topics, name, signal)
         elif signal.kind == "music":
             if signal.creator and signal.creator.strip():
-                artist_counts[signal.creator.strip()] += 1
+                artist_name = signal.creator.strip()
+                # Group by MBID when available, otherwise by normalized artist name
+                artist_key = f"mbid:{signal.mbid}" if signal.mbid else artist_name.lower()
+                existing_artist = artist_topics.get(artist_key)
+                if existing_artist is None:
+                    existing_artist = _ArtistMeta(
+                        name=artist_name,
+                        mbid=signal.mbid,
+                        disambiguation=signal.disambiguation,
+                    )
+                    artist_topics[artist_key] = existing_artist
+                existing_artist.count += 1
+                if existing_artist.mbid is None and signal.mbid:
+                    existing_artist.mbid = signal.mbid
+                if existing_artist.disambiguation is None and signal.disambiguation:
+                    existing_artist.disambiguation = signal.disambiguation
+                if signal.title and signal.title not in existing_artist.albums:
+                    existing_artist.albums.append(signal.title)
+                for g in signal.genres:
+                    g_clean = g.strip()
+                    if g_clean and g_clean not in existing_artist.genres:
+                        existing_artist.genres.append(g_clean)
             for genre in signal.genres:
                 g = genre.strip()
                 if g:
@@ -201,11 +287,15 @@ def build_discovery_queries(
         for meta in series_topics.values()
     ]
 
-    music_queries: list[tuple[str, str, str]] = []
-    for artist, _ in artist_counts.most_common(6):
-        music_queries.append(
-            ("music", artist, f'"{artist}" music (interview OR essay OR review OR profile)')
-        )
+    ranked_artists = sorted(
+        artist_topics.values(),
+        key=lambda m: m.count,
+        reverse=True,
+    )[:6]
+    music_queries: list[tuple[str, str, str]] = [
+        ("music", meta.name, _build_artist_query(meta))
+        for meta in ranked_artists
+    ]
     for genre, _ in genre_counts.most_common(3):
         music_queries.append(
             ("music", genre, f'"{genre}" music (essay OR history OR feature)')

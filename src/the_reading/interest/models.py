@@ -23,6 +23,8 @@ class SignalItem(BaseModel):
     network: str | None = None
     imdb_id: str | None = None
     tmdb_id: str | None = None
+    mbid: str | None = None
+    disambiguation: str | None = None
 
 
 class InterestProfile(BaseModel):
@@ -63,6 +65,10 @@ class InterestProfile(BaseModel):
                     parts.append(f"[{', '.join(item.genres[:3])}]")
                 if item.imdb_id:
                     parts.append(f"[imdb:{item.imdb_id}]")
+                if item.mbid:
+                    parts.append(f"[mbid:{item.mbid}]")
+                if item.disambiguation:
+                    parts.append(f"({item.disambiguation})")
                 if item.rating is not None:
                     parts.append(f"(rated {item.rating:g})")
                 if item.notes:
